@@ -104,10 +104,12 @@ def publish_form(backends, routes):
     for name, url in backends:
         data.append(("backend_name", name))
         data.append(("backend_url", url))
-    for route in routes:
+    for index, route in enumerate(routes):
         data.append(("route_path", route["path"]))
         data.append(("route_match", route.get("match", "prefix")))
         data.append(("route_backend", route["backend"]))
+        if route.get("upload"):
+            data.append(("route_upload", str(index)))
     return data
 
 
@@ -244,3 +246,29 @@ def test_probe_rejects_bad_input(publisher):
         timeout=10,
     )
     assert response.status_code == 400
+
+
+def test_publish_preserves_upload_flag(publisher):
+    server, path = publisher
+    seed(path, version=1)
+    response = http.post(
+        server.url + "/publish",
+        data=publish_form(
+            list(CATALOG.items()),
+            [
+                {
+                    "path": "/upload",
+                    "match": "prefix",
+                    "backend": "sample-a",
+                    "upload": True,
+                },
+                {"path": "/plain", "match": "prefix", "backend": "sample-b"},
+            ],
+        ),
+        allow_redirects=False,
+        timeout=10,
+    )
+    assert response.status_code == 302
+    routes = {item["path"]: item for item in json.loads(path.read_text())["routes"]}
+    assert routes["/upload"]["upload"] is True
+    assert "upload" not in routes["/plain"]

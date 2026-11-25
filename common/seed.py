@@ -21,13 +21,23 @@ from common.storage import atomic_write_json, read_version
 
 LOG = logging.getLogger("config-seed")
 
+# Routes to this backend are marked as streaming upload routes.
+UPLOAD_BACKEND = "archive"
+
 
 def build_seed(catalog: dict[str, str]) -> dict:
     backends = [{"name": name, "url": url} for name, url in sorted(catalog.items())]
-    routes = [
-        {"path": f"/{name}", "match": "prefix", "backend": name}
-        for name in sorted(catalog)
-    ]
+    routes = []
+    for name in sorted(catalog):
+        route = {
+            "path": f"/{name}",
+            "match": "prefix",
+            "backend": name,
+        }
+        if name == UPLOAD_BACKEND:
+            # The archive backend accepts raw, length-declared package uploads.
+            route["upload"] = True
+        routes.append(route)
     data = {
         "schema_version": SCHEMA_VERSION,
         "version": 1,

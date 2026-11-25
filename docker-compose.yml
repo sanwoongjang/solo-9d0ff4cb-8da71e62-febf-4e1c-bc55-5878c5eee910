@@ -2,8 +2,8 @@ name: gateway-publish
 
 x-app-env: &app-env
   CONFIG_PATH: /data/routes.json
-  BACKEND_CATALOG: '{"sample-a":"http://sample-a:9000","sample-b":"http://sample-b:9000"}'
-  BACKEND_LABELS: '{"sample-a":"样例服务 A","sample-b":"样例服务 B"}'
+  BACKEND_CATALOG: '{"sample-a":"http://sample-a:9000","sample-b":"http://sample-b:9000","archive":"http://archive:9000"}'
+  BACKEND_LABELS: '{"sample-a":"样例服务 A","sample-b":"样例服务 B","archive":"构建包归档"}'
   LOG_LEVEL: INFO
 
 services:
@@ -36,7 +36,8 @@ services:
     environment:
       <<: *app-env
       UPSTREAM_CONNECT_TIMEOUT: "3"
-      UPSTREAM_READ_TIMEOUT: "150"
+      UPSTREAM_READ_TIMEOUT: "300"
+      MAX_UPLOAD_BYTES: "134217728"
     ports:
       - "8080:8000"
     volumes:
@@ -114,7 +115,7 @@ services:
       - gunicorn
       - --workers=2
       - --threads=8
-      - --timeout=180
+      - --timeout=300
       - --bind=0.0.0.0:9000
       - samples.app:app
     environment:
@@ -130,5 +131,38 @@ services:
       start_period: 3s
     restart: unless-stopped
 
+  archive:
+    build: .
+    image: gateway-publish:latest
+    user: "10001:10001"
+    command:
+      - gunicorn
+      - --workers=2
+      - --threads=8
+      # A slow upload occupies one worker thread for its whole duration;
+      # gthread keeps the worker heartbeat going from its main loop, so a
+      # slowly progressing upload is not killed by --timeout (a fully stalled
+      # connection still is).
+      - --timeout=300
+      - --graceful-timeout=30
+      - --bind=0.0.0.0:9000
+      - samples.archive:app
+    environment:
+      ARCHIVE_DATA: /data/archive
+      ARCHIVE_PREFIX: /archive
+      LOG_LEVEL: INFO
+    ports:
+      - "9003:9000"
+    volumes:
+      - archive-data:/data/archive
+    healthcheck:
+      test: ["CMD", "python", "-m", "common.healthcheck", "http://127.0.0.1:9000/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 3s
+    restart: unless-stopped
+
 volumes:
   gateway-config:
+  archive-data:

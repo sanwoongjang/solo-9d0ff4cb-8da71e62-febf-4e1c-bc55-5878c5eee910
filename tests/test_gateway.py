@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import socket
 import threading
 import time
 
@@ -51,6 +54,50 @@ def make_backend(name: str) -> Flask:
         )
         response.headers["X-Sample-Service"] = name
         return response
+
+    return app
+
+
+def make_upload_backend(events: list) -> Flask:
+    """Backend that records framing headers and streams the body to disk."""
+    app = Flask("backend-upload")
+
+    def handle_upload(path: str = ""):
+        length = request.headers.get("Content-Length")
+        te = request.headers.get("Transfer-Encoding")
+        events.append(
+            {"phase": "connected", "content_length": length, "transfer_encoding": te}
+        )
+        chunks = 0
+        digest = hashlib.sha256()
+        received = 0
+        while True:
+            chunk = request.stream.read(65536)
+            if not chunk:
+                break
+            chunks += 1
+            received += len(chunk)
+            digest.update(chunk)
+            events.append({"phase": "chunk", "size": len(chunk), "total": received})
+        return Response(
+            json.dumps(
+                {"bytes": received, "chunks": chunks, "sha256": digest.hexdigest()}
+            ),
+            mimetype="application/json",
+        )
+
+    # The gateway forwards the full raw path; accept both bare and prefixed.
+    app.add_url_rule("/uploads", "uploads", handle_upload, methods=["POST", "PUT"])
+    app.add_url_rule(
+        "/archive/uploads",
+        "uploads_prefixed",
+        handle_upload,
+        methods=["POST", "PUT"],
+    )
+
+    @app.get("/healthz")
+    def healthz():
+        return Response("ok", mimetype="text/plain")
 
     return app
 
@@ -288,3 +335,192 @@ def test_query_string_and_method_forwarded(gateway):
     response = http.post(server.url + "/a/deep?x=1&y=2", data=b"hi", timeout=10)
     assert response.status_code == 200
     assert response.headers["X-Gateway-Backend"] == "sample-b"
+
+
+@pytest.fixture()
+def upload_gateway(tmp_path, monkeypatch):
+    config_path = tmp_path / "routes.json"
+    events: list = []
+    monkeypatch.setenv("CONFIG_PATH", str(config_path))
+    monkeypatch.delenv("BACKEND_CATALOG", raising=False)
+    # Keep the limit tiny so tests do not move real 128 MiB payloads.
+    monkeypatch.setenv("MAX_UPLOAD_BYTES", "1048576")
+    with ThreadedServer(make_upload_backend(events)) as upload:
+        app = create_app()
+        with ThreadedServer(app) as server:
+            yield server, config_path, upload, events
+
+
+def write_upload_route(path, upload_url, *, upload=True, version=1):
+    write_config(
+        path,
+        {"archive": upload_url},
+        [
+            {
+                "path": "/archive",
+                "match": "prefix",
+                "backend": "archive",
+                "upload": upload,
+            }
+        ],
+        version=version,
+    )
+
+
+def test_upload_is_streamed_with_content_length_and_intact_body(upload_gateway):
+    server, path, upload, events = upload_gateway
+    write_upload_route(path, upload.url)
+    payload = os.urandom(500_000)
+    response = http.post(
+        server.url + "/archive/uploads",
+        data=payload,
+        headers={"Content-Type": "application/octet-stream"},
+        timeout=30,
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["bytes"] == len(payload)
+    assert body["sha256"] == hashlib.sha256(payload).hexdigest()
+    # The backend must see the same framing as the client declared.
+    assert events[0]["phase"] == "connected"
+    assert events[0]["content_length"] == str(len(payload))
+    assert events[0]["transfer_encoding"] is None
+    # The body reached the backend in several bounded reads, not one big blob.
+    chunk_events = [event for event in events if event["phase"] == "chunk"]
+    assert len(chunk_events) > 1
+    assert all(event["size"] <= 64 * 1024 for event in chunk_events)
+
+
+def test_upload_over_limit_rejected_before_backend_connects(upload_gateway):
+    server, path, upload, events = upload_gateway
+    write_upload_route(path, upload.url)
+    payload = b"x" * (1_048_576 + 1)
+    response = http.post(
+        server.url + "/archive/uploads", data=payload, timeout=30
+    )
+    assert response.status_code == 413
+    assert response.json()["error"] == "upload_too_large"
+    assert response.headers["X-Gateway-Backend"] == "archive"
+    # No backend connection may have been opened for the oversized request.
+    assert events == []
+
+
+def test_upload_without_content_length_is_rejected(upload_gateway):
+    server, path, upload, events = upload_gateway
+    write_upload_route(path, upload.url)
+
+    def chunked_body():
+        yield b"chunk-one"
+        yield b"chunk-two"
+
+    response = http.post(
+        server.url + "/archive/uploads", data=chunked_body(), timeout=10
+    )
+    assert response.status_code == 411
+    assert response.json()["error"] == "length_required"
+    assert events == []
+
+
+def test_non_upload_route_keeps_buffered_proxy(upload_gateway):
+    server, path, upload, events = upload_gateway
+    # Route exists but the upload flag is off: ordinary proxying still works.
+    write_upload_route(path, upload.url, upload=False)
+    response = http.post(
+        server.url + "/archive/uploads", data=b"small", timeout=10
+    )
+    assert response.status_code == 200
+    assert response.json()["bytes"] == 5
+
+
+def test_client_abort_mid_upload_does_not_corrupt_gateway(upload_gateway):
+    server, path, upload, events = upload_gateway
+    write_upload_route(path, upload.url)
+    raw = socket.create_connection(("127.0.0.1", server.port), timeout=10)
+    try:
+        raw.sendall(
+            b"POST /archive/uploads HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Length: 100000\r\n"
+            b"Content-Type: application/octet-stream\r\n\r\n"
+        )
+        raw.sendall(b"a" * 4096)
+        # Give the gateway time to forward the first bytes, then hang up.
+        deadline = time.time() + 5
+        while not events and time.time() < deadline:
+            time.sleep(0.05)
+        assert events and events[0]["phase"] == "connected"
+    finally:
+        raw.close()
+
+    # The gateway worker survives and serves the next request normally.
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        try:
+            follow_up = http.post(
+                server.url + "/archive/uploads", data=b"ok", timeout=10
+            )
+            if follow_up.status_code == 200:
+                break
+        except http.RequestException:
+            time.sleep(0.2)
+    else:
+        pytest.fail("gateway did not recover after client abort")
+    assert follow_up.json()["bytes"] == 2
+
+
+def test_bounded_reader_raises_on_early_eof_and_caps_oversize_stream():
+    from gateway.app import UploadClientAborted, _BoundedRequestBody
+
+    class FakeStream:
+        def __init__(self, chunks):
+            self._chunks = list(chunks)
+
+        def read(self, size):
+            chunk = self._chunks.pop(0) if self._chunks else b""
+            return chunk[:size]
+
+    # Early EOF before the declared length is reached -> explicit abort.
+    reader = _BoundedRequestBody(FakeStream([b"ab", b"cd"]), 10)
+    assert reader.read(2) == b"ab"
+    assert reader.read(2) == b"cd"
+    with pytest.raises(UploadClientAborted):
+        reader.read(2)
+
+    # A stream returning more than asked never exposes past the declared size.
+    reader = _BoundedRequestBody(FakeStream([b"abcdefghij"]), 4)
+    assert reader.read(1024) == b"abcd"
+    assert reader.read(1024) == b""
+    assert reader.remaining == 0
+
+
+def test_client_abort_detection_unwraps_requests_exceptions():
+    import requests
+    from urllib3.exceptions import ProtocolError
+
+    from gateway.app import UploadClientAborted, _is_client_abort
+
+    assert _is_client_abort(UploadClientAborted("early"))
+
+    # Mirror how requests/adapters.py wraps urllib3 errors:
+    # ``raise ConnectionError(err)`` inside the handler keeps ``__context__``.
+    try:
+        try:
+            raise UploadClientAborted("x")
+        except UploadClientAborted as inner:
+            raise ProtocolError("connection aborted") from inner
+    except ProtocolError as protocol_error:
+        try:
+            raise requests.ConnectionError(protocol_error)
+        except requests.ConnectionError as wrapped:
+            assert _is_client_abort(wrapped)
+
+    assert not _is_client_abort(requests.ConnectionError("ordinary failure"))
+
+
+def test_put_upload_uses_streaming_path(upload_gateway):
+    server, path, upload, events = upload_gateway
+    write_upload_route(path, upload.url)
+    response = http.put(server.url + "/archive/uploads", data=b"put-body", timeout=10)
+    assert response.status_code == 200
+    assert response.json()["bytes"] == 8
+    assert events[0]["content_length"] == "8"

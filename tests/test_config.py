@@ -182,3 +182,43 @@ def test_config_is_immutable():
     config = parse_config(base_config(), catalog=CATALOG)
     with pytest.raises(TypeError):
         config.backends["x"] = None  # type: ignore[index]
+
+
+def test_upload_flag_defaults_to_false_and_round_trips():
+    config = parse_config(base_config(), catalog=CATALOG)
+    assert all(route.upload is False for route in config.routes)
+    # The flag is omitted from the serialized form when disabled.
+    dumped = config.to_dict()
+    assert all("upload" not in route for route in dumped["routes"])
+
+    with_flag = parse_config(
+        base_config(
+            routes=[
+                {
+                    "path": "/archive",
+                    "match": "prefix",
+                    "backend": "sample-a",
+                    "upload": True,
+                }
+            ]
+        ),
+        catalog=CATALOG,
+    )
+    assert with_flag.routes[0].upload is True
+    assert with_flag.to_dict()["routes"][0]["upload"] is True
+
+
+def test_upload_flag_must_be_boolean():
+    with pytest.raises(ConfigValidationError):
+        parse_config(
+            base_config(
+                routes=[
+                    {
+                        "path": "/archive",
+                        "backend": "sample-a",
+                        "upload": "yes",
+                    }
+                ]
+            ),
+            catalog=CATALOG,
+        )

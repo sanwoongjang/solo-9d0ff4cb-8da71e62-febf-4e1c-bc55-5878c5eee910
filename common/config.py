@@ -50,6 +50,7 @@ class Route:
     path: str
     backend: str
     match: str = "prefix"
+    upload: bool = False
 
 
 @dataclass(frozen=True)
@@ -93,7 +94,14 @@ class GatewayConfig:
                 for b in sorted(self.backends.values(), key=lambda item: item.name)
             ],
             "routes": [
-                {"path": r.path, "match": r.match, "backend": r.backend}
+                {
+                    "path": r.path,
+                    "match": r.match,
+                    "backend": r.backend,
+                    # Only persist the flag when it is enabled so existing
+                    # route files keep their exact shape.
+                    **({"upload": True} if r.upload else {}),
+                }
                 for r in self.routes
             ],
         }
@@ -236,6 +244,7 @@ def parse_config(
         path = item.get("path")
         backend = item.get("backend")
         match = item.get("match", "prefix")
+        upload = item.get("upload", False)
         if not isinstance(path, str) or not _PATH_RE.fullmatch(path):
             errors.append(f"{label}的 path 必须是以 / 开头的绝对路径")
             continue
@@ -249,6 +258,9 @@ def parse_config(
         if match not in _MATCH_TYPES:
             errors.append(f"{label}的 match 只能是 prefix 或 exact")
             continue
+        if not isinstance(upload, bool):
+            errors.append(f"{label}的 upload 只能是布尔值")
+            continue
         if not isinstance(backend, str) or not backend:
             errors.append(f"{label}的 backend 不能为空")
             continue
@@ -259,7 +271,9 @@ def parse_config(
             errors.append(f"路由路径重复：{path}")
             continue
         seen_paths.add(path)
-        routes.append(Route(path=path, backend=backend, match=match))
+        routes.append(
+            Route(path=path, backend=backend, match=match, upload=upload)
+        )
 
     if errors:
         raise ConfigValidationError(errors)

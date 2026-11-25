@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CI 构建包归档</title>
+<style>
+  :root {
+    --bg: #f5f6f8; --card: #fff; --ink: #1c2430; --muted: #667085;
+    --line: #d8dee8; --accent: #1f6feb; --ok: #1a7f37; --bad: #b42318;
+    --warn: #9a6700; --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { background: #101828; color: #fff; padding: 16px 24px; }
+  header h1 { margin: 0; font-size: 18px; font-weight: 600; }
+  header p { margin: 4px 0 0; color: #c8d1df; font-size: 12px; }
+  main { max-width: 920px; margin: 0 auto; padding: 20px 24px 60px; }
+  section.card { background: var(--card); border: 1px solid var(--line);
+                 border-radius: 10px; padding: 18px; margin-bottom: 20px; }
+  h2 { margin: 0 0 8px; font-size: 15px; }
+  .hint { color: var(--muted); font-size: 12px; margin: 0 0 14px; }
+  .controls { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  input[type=file] { flex: 1 1 260px; }
+  button { border-radius: 7px; font: inherit; font-weight: 600; cursor: pointer;
+           padding: 9px 18px; border: 1px solid var(--line); }
+  button.primary { background: var(--accent); color: #fff; border: 0; }
+  button.danger { background: #fff; color: var(--bad); border-color: #f5c2bd; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .progress-wrap { margin-top: 14px; display: none; }
+  .progress-bar { height: 10px; background: #eef2f7; border-radius: 999px;
+                  overflow: hidden; }
+  .progress-fill { height: 100%; width: 0; background: var(--accent);
+                   transition: width .15s ease; }
+  .progress-meta { display: flex; justify-content: space-between; margin-top: 6px;
+                   font-size: 12px; color: var(--muted); font-family: var(--mono); }
+  .pill { display: inline-block; padding: 2px 9px; border-radius: 999px;
+          font-size: 12px; font-weight: 600; }
+  .pill.ok { background: #e6f4ea; color: var(--ok); }
+  .pill.bad { background: #fdecea; color: var(--bad); }
+  .pill.warn { background: #fff4d6; color: var(--warn); }
+  dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px;
+          margin: 10px 0 0; font-size: 12px; }
+  dl.kv dt { color: var(--muted); }
+  dl.kv dd { margin: 0; font-family: var(--mono); word-break: break-all; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid var(--line);
+           font-size: 12px; vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  td.mono { font-family: var(--mono); word-break: break-all; }
+  .flash { border-radius: 8px; padding: 10px 14px; margin-bottom: 14px;
+           font-size: 13px; display: none; }
+  .flash.ok { background: #e6f4ea; color: var(--ok); border: 1px solid #b7e1c0; }
+  .flash.bad { background: #fdecea; color: var(--bad); border: 1px solid #f5c2bd; }
+  code { font-family: var(--mono); }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>CI 构建包归档</h1>
+  <p>边收边转 · 收齐后原子替换 · 中途断开保留上一份包与接收结果</p>
+</header>
+<main>
+  <section class="card">
+    <h2>上传构建包</h2>
+    <p class="hint">
+      网关对指定上传路径做流式转发：POST 必须带 <code>Content-Length</code>，
+      超过上限会在连接归档端之前被拒绝；归档端写临时文件，收齐并校验 SHA-256 后才替换上一份包。
+    </p>
+    <div class="controls">
+      <input type="file" id="package-file">
+      <button class="primary" id="upload-btn" type="button">上传</button>
+      <button class="danger" id="cancel-btn" type="button" disabled>取消</button>
+      <button id="refresh-btn" type="button">刷新接收结果</button>
+    </div>
+    <div class="progress-wrap" id="progress-wrap">
+      <div class="progress-bar"><div class="progress-fill" id="progress-fill"></div></div>
+      <div class="progress-meta">
+        <span id="progress-text">0 / 0 字节</span>
+        <span id="progress-percent">0%</span>
+      </div>
+    </div>
+    <div class="flash ok" id="flash-ok"></div>
+    <div class="flash bad" id="flash-bad"></div>
+  </section>
+
+  <section class="card">
+    <h2>当前接收结果</h2>
+    {% if current %}
+    <p>
+      <span class="pill {{ 'ok' if current.state == 'received' else 'bad' }}">
+        {{ '已收齐' if current.state == 'received' else '中断' }}
+      </span>
+    </p>
+    <dl class="kv">
+      <dt>上传 ID</dt><dd>{{ current.upload_id }}</dd>
+      <dt>接收时间</dt><dd>{{ current.received_at }}</dd>
+      <dt>字节数</dt><dd>{{ current.bytes_received }}</dd>
+      <dt>SHA-256</dt><dd>{{ current.sha256 }}</dd>
+      <dt>Content-Type</dt><dd>{{ current.content_type or "—" }}</dd>
+      {% if current.note %}<dt>说明</dt><dd>{{ current.note }}</dd>{% endif %}
+      <dt>当前包</dt>
+      <dd>{% if has_package %}<a href="{{ prefix }}/package">下载 package.bin</a>{% else %}尚无已收齐的包{% endif %}</dd>
+    </dl>
+    {% else %}
+    <p class="hint">还没有任何上传记录。</p>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <h2>最近接收记录</h2>
+    <table>
+      <thead>
+        <tr><th>状态</th><th>接收时间</th><th>字节数</th><th>SHA-256</th><th>说明</th></tr>
+      </thead>
+      <tbody id="receipt-rows">
+      {% for item in receipts %}
+        <tr>
+          <td><span class="pill {{ 'ok' if item.state == 'received' else 'bad' }}">
+            {{ '收齐' if item.state == 'received' else '中断' }}
+          </span></td>
+          <td>{{ item.received_at }}</td>
+          <td class="mono">{{ item.bytes_received }}</td>
+          <td class="mono">{{ item.sha256[:16] }}…</td>
+          <td>{{ item.note or "—" }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+const PREFIX = {{ prefix|tojson }};
+const UPLOAD_URL = PREFIX + "/uploads";
+const RECEIPTS_URL = PREFIX + "/receipts";
+
+const fileInput = document.getElementById("package-file");
+const uploadBtn = document.getElementById("upload-btn");
+const cancelBtn = document.getElementById("cancel-btn");
+const refreshBtn = document.getElementById("refresh-btn");
+const progressWrap = document.getElementById("progress-wrap");
+const progressFill = document.getElementById("progress-fill");
+const progressText = document.getElementById("progress-text");
+const progressPercent = document.getElementById("progress-percent");
+const flashOk = document.getElementById("flash-ok");
+const flashBad = document.getElementById("flash-bad");
+
+let xhr = null;
+
+function formatBytes(n) {
+  if (n < 1024) return n + " B";
+  const units = ["KiB", "MiB", "GiB"];
+  let value = n / 1024, unit = 0;
+  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++; }
+  return value.toFixed(2) + " " + units[unit];
+}
+
+function showOk(html) {
+  flashOk.innerHTML = html;
+  flashOk.style.display = "block";
+  flashBad.style.display = "none";
+}
+
+function showBad(html) {
+  flashBad.innerHTML = html;
+  flashBad.style.display = "block";
+  flashOk.style.display = "none";
+}
+
+function setUploading(active) {
+  uploadBtn.disabled = active;
+  cancelBtn.disabled = !active;
+  fileInput.disabled = active;
+}
+
+uploadBtn.addEventListener("click", () => {
+  const file = fileInput.files[0];
+  if (!file) { showBad("请先选择一个构建包文件。"); return; }
+  xhr = new XMLHttpRequest();
+  xhr.open("POST", UPLOAD_URL, true);
+  // The browser sets Content-Length; the gateway rejects oversize requests
+  // before opening the backend connection.
+  xhr.upload.addEventListener("progress", (event) => {
+    if (!event.lengthComputable) return;
+    const percent = Math.round((event.loaded / event.total) * 100);
+    progressFill.style.width = percent + "%";
+    progressPercent.textContent = percent + "%";
+    progressText.textContent =
+      formatBytes(event.loaded) + " / " + formatBytes(event.total);
+  });
+  xhr.addEventListener("load", () => {
+    setUploading(false);
+    progressWrap.style.display = "none";
+    let payload = null;
+    try { payload = JSON.parse(xhr.responseText); } catch (_e) { /* below */ }
+    if (xhr.status >= 200 && xhr.status < 300 && payload) {
+      showOk("上传完成：" + payload.bytes_received + " 字节，SHA-256 <code>"
+        + payload.sha256 + "</code>。页面即将刷新接收结果。");
+      setTimeout(() => window.location.reload(), 800);
+    } else {
+      const detail = payload && (payload.note || payload.message)
+        ? (payload.note || payload.message)
+        : ("HTTP " + xhr.status + " " + xhr.statusText);
+      showBad("上传被拒绝或失败：" + detail);
+    }
+  });
+  xhr.addEventListener("error", () => {
+    setUploading(false);
+    progressWrap.style.display = "none";
+    showBad("网络错误，连接已断开。可刷新接收结果确认上一份包仍可查。");
+  });
+  xhr.addEventListener("abort", () => {
+    setUploading(false);
+    progressWrap.style.display = "none";
+    showBad("已取消上传：归档端会清理未收齐的临时文件，上一份包保持不变。");
+  });
+  progressWrap.style.display = "block";
+  progressFill.style.width = "0%";
+  flashOk.style.display = flashBad.style.display = "none";
+  setUploading(true);
+  xhr.send(file);
+});
+
+cancelBtn.addEventListener("click", () => {
+  if (xhr) xhr.abort();
+});
+
+refreshBtn.addEventListener("click", () => window.location.reload());
+</script>
+</body>
+</html>

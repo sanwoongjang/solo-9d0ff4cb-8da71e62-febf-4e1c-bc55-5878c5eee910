@@ -12,17 +12,20 @@ docker compose up -d --build
 
 | 服务 | 地址 | 说明 |
 | --- | --- | --- |
-| 发布页 | http://localhost:8081/ | 填写后端表 + 路由表，发布；延时试请求 |
+| 发布页 | http://localhost:8081/ | 填写后端表 + 路由表，发布；延时试请求；勾选路由的“流式上传” |
 | 网关 | http://localhost:8080/ | 按配置卷中的路由转发；`/__gateway/status` 查看现役配置 |
 | 样例 A | http://localhost:9001/ | Compose 中的 `sample-a` |
 | 样例 B | http://localhost:9002/ | Compose 中的 `sample-b` |
+| 归档端 | http://localhost:9003/ | Compose 中的 `archive`，CI 构建包上传/接收结果页 |
 
 首次启动时 `config-init` 会准备共享卷并写入版本 1 的示例配置：
-`/sample-a` → `sample-a`，`/sample-b` → `sample-b`。
+`/sample-a` → `sample-a`，`/sample-b` → `sample-b`，
+`/archive` → `archive`（该路由带 `upload: true` 流式上传标记）。
 
 ```bash
 curl -i http://localhost:8080/sample-a/hello   # 200，X-Gateway-Backend: sample-a
 curl -i http://localhost:8080/nope             # 404 route_not_found
+# 打开 http://localhost:8080/archive/ 即可选择构建包上传、取消并查看接收结果
 ```
 
 ## 关键行为
@@ -47,6 +50,31 @@ curl -i http://localhost:8080/nope             # 404 route_not_found
   （`X-Gateway-Route`）和使用的配置版本（`X-Gateway-Config-Version`）。
   因此可以在一次慢请求进行期间发布新配置，观察“新请求 404 / 在途请求 200”。
 
+## 流式构建包上传
+
+路由配置中的 `upload: true` 把一条路由标记为流式上传路由（仅对 POST/PUT 生效，
+其余方法与普通转发一致）。发布页路由表中的“流式上传”勾选框即该标记。
+
+- **只接收带 Content-Length 的原始文件**：上传请求必须声明 `Content-Length`；
+  分块传输（无 Content-Length）在网关返回 411，非法长度返回 400。
+- **超限在连接后端前拒绝**：上限默认 128 MiB（`MAX_UPLOAD_BYTES`）。
+  超限请求仅凭请求头即可判定，网关不会向后端打开任何连接，直接返回
+  413 `upload_too_large`。
+- **边收边转、固定缓冲**：网关把入站流包装成固定 64 KiB 读取的文件式对象交给
+  requests/urllib3 转发，内存占用不随包大小增长（20 MiB 包实测网关 RSS 增量
+  约为 0）；归档端在上传结束前就能持续收到字节。
+- **收齐才替换**：归档端把每个上传写入独立临时文件并计算 SHA-256，完整收齐后
+  才用 `os.replace` 原子替换上一份包，返回字节数与 SHA-256；空上传体按 400
+  拒绝，不替换现有包。
+- **中途断开可恢复**：客户端提前断连时，网关关闭到归档端的连接，归档端删除未
+  收齐的临时文件并记录一条 `aborted` 接收结果；上一份包及其接收结果仍可通过
+  `GET /archive/receipts` 查询。归档端启动时还会清扫进程崩溃遗留的 `.part`。
+- **多 worker 一致**：接收结果持久化在归档卷的 `receipts.json`，任意 worker
+  响应查询结果都相同。
+
+归档端页面（经网关 `http://localhost:8080/archive/` 或直连 9003）支持选择文件
+上传、进度显示、中途取消，并列出当前包与最近接收记录。
+
 ## 配置格式
 
 共享卷中的 `/data/routes.json`：
@@ -62,13 +90,16 @@ curl -i http://localhost:8080/nope             # 404 route_not_found
   ],
   "routes": [
     {"path": "/api", "match": "prefix", "backend": "sample-a"},
-    {"path": "/health", "match": "exact", "backend": "sample-b"}
+    {"path": "/health", "match": "exact", "backend": "sample-b"},
+    {"path": "/archive", "match": "prefix", "backend": "archive", "upload": true}
   ]
 }
 ```
 
 匹配规则：`exact` 只匹配完全相同的路径；`prefix` 匹配该路径本身及其
 `/` 子路径（`/api` 不会匹配 `/apifoo`）；多条命中时取最长路径。
+路由可选的 `upload` 为布尔值，缺省为 `false`；为 `true` 时该路径的
+POST/PUT 按上面的“流式构建包上传”处理。
 
 ## 配置项（`x-app-env`，见 `docker-compose.yml`）
 
@@ -77,16 +108,25 @@ curl -i http://localhost:8080/nope             # 404 route_not_found
 | `CONFIG_PATH` | `/data/routes.json` | 共享卷中的配置文件 |
 | `BACKEND_CATALOG` | 两个样例服务 | 允许的后端名 → 地址（JSON） |
 | `BACKEND_LABELS` | 中文名 | 发布页显示名（JSON） |
-| `UPSTREAM_CONNECT_TIMEOUT` / `UPSTREAM_READ_TIMEOUT` | 3 / 150 秒 | 网关到后端超时 |
+| `UPSTREAM_CONNECT_TIMEOUT` / `UPSTREAM_READ_TIMEOUT` | 3 / 150 秒 | 网关到后端超时（Compose 中读超时调到 300 秒以容纳慢速上传） |
+| `MAX_UPLOAD_BYTES` | 134217728（128 MiB） | 流式上传路由的请求体上限，超限在连接后端前拒绝 |
+| `MAX_REQUEST_BYTES` | 同上传上限 | 网关 WSGI 输入流的通用安全上限，实际取两者较大值 |
 | `PROBE_TIMEOUT` | 180 秒 | 发布页试请求超时 |
+
+归档端（`archive` 服务）专用变量：
+
+| 变量 | 默认 | 用途 |
+| --- | --- | --- |
+| `ARCHIVE_DATA` | `/data/archive` | 构建包、临时文件与 `receipts.json` 的存放卷 |
+| `ARCHIVE_PREFIX` | （空） | 经网关访问时的路径前缀，会额外注册一套带前缀的路由 |
 
 ## 目录结构
 
 ```
 common/      共享配置模型、原子存储、初始化脚本
-gateway/     Flask 反向代理 + 配置快照存储
+gateway/     Flask 反向代理 + 配置快照存储 + 流式上传转发
 publisher/   发布页（Flask + 服务端校验 + 延时试请求）
-samples/     可自报身份、可延时的样例后端
+samples/     可自报身份、可延时的样例后端；archive 为构建包归档端
 tests/       pytest 单元/集成测试
 ```
 
@@ -96,8 +136,11 @@ tests/       pytest 单元/集成测试
 python3 -m pytest -q tests
 ```
 
-测试覆盖：配置校验与路由匹配、原子写入与并发读取、网关转发/404/在途请求/
-坏配置兜底/后端不可达、发布页的成功发布/校验拒绝/写入失败/试请求。
+测试覆盖：配置校验与路由匹配（含 `upload` 标记）、原子写入与并发读取、
+网关转发/404/在途请求/坏配置兜底/后端不可达、流式上传的 Content-Length
+透传/分块拒绝/超限不连后端/客户端中断/有界读取、归档端收齐替换/SHA-256/
+中断清理/空包拒绝/重启后接收结果可查/孤儿临时文件清扫、发布页的成功发布/
+校验拒绝/写入失败/试请求/上传标记回填。
 
 ## 已知限制
 

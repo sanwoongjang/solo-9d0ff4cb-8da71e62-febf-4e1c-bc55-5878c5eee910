@@ -149,13 +149,18 @@ def _form_rows(form) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     route_paths = form.getlist("route_path")
     route_matches = form.getlist("route_match")
     route_backends = form.getlist("route_backend")
+    # Checkboxes only submit a value for checked rows; use a lookup set.
+    route_uploads = set(form.getlist("route_upload"))
     routes = [
         {
             "path": path.strip(),
             "match": (match or "prefix").strip(),
             "backend": (backend or "").strip(),
+            "upload": str(index) in route_uploads,
         }
-        for path, match, backend in zip(route_paths, route_matches, route_backends)
+        for index, (path, match, backend) in enumerate(
+            zip(route_paths, route_matches, route_backends)
+        )
         if path.strip() or backend.strip()
     ]
     return backends, routes
@@ -286,7 +291,12 @@ def create_app() -> Flask:
                 for b in sorted(config.backends.values(), key=lambda i: i.name)
             ]
             form_routes = [
-                {"path": r.path, "match": r.match, "backend": r.backend}
+                {
+                    "path": r.path,
+                    "match": r.match,
+                    "backend": r.backend,
+                    "upload": r.upload,
+                }
                 for r in config.routes
             ]
         else:
@@ -294,7 +304,12 @@ def create_app() -> Flask:
                 {"name": name, "url": url} for name, url in sorted(catalog.items())
             ]
             form_routes = [
-                {"path": f"/{name}", "match": "prefix", "backend": name}
+                {
+                    "path": f"/{name}",
+                    "match": "prefix",
+                    "backend": name,
+                    "upload": name == "archive",
+                }
                 for name, _url in sorted(catalog.items())
             ]
         published = request.args.get("published")

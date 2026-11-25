@@ -111,12 +111,12 @@
 
           <h3 style="font-size:13px;margin:20px 0 6px;">路由表</h3>
           <table>
-            <thead><tr><th style="width:33%">路径</th><th style="width:20%">匹配</th><th>后端</th><th style="width:40px"></th></tr></thead>
+            <thead><tr><th style="width:28%">路径</th><th style="width:16%">匹配</th><th>后端</th><th style="width:64px;">流式上传</th><th style="width:40px"></th></tr></thead>
             <tbody id="route-rows"></tbody>
           </table>
           <div class="actions">
             <button type="button" class="secondary" id="add-route">+ 添加路由</button>
-            <span class="muted">前缀匹配取最长路径；共 {{ max_routes }} 条上限</span>
+            <span class="muted">前缀匹配取最长路径；共 {{ max_routes }} 条上限。勾选“流式上传”后，该路径的 POST/PUT 必须带 Content-Length，网关边收边转、超限在连接后端前拒绝</span>
           </div>
 
           <div class="actions" style="margin-top:18px;border-top:1px solid var(--line);padding-top:16px;">
@@ -274,6 +274,7 @@ function addBackendRow(data) {
 
 function addRouteRow(data) {
   const row = document.createElement("tr");
+  const checked = data.upload ? " checked" : "";
   row.innerHTML = `
     <td><input name="route_path" value="${escapeAttr(data.path || "/")}"></td>
     <td><select name="route_match">
@@ -281,12 +282,27 @@ function addRouteRow(data) {
       <option value="exact"${data.match === "exact" ? " selected" : ""}>精确</option>
     </select></td>
     <td><select name="route_backend"></select></td>
+    <td style="text-align:center;"><input type="checkbox" name="route_upload"
+        title="勾选后该路径的 POST/PUT 按原始文件流式转发"${checked}></td>
     <td><button type="button" class="rowbtn" title="删除">×</button></td>
   `;
   row.querySelector(".rowbtn").addEventListener("click", () => row.remove());
   routeBody.appendChild(row);
   refreshRouteBackends(data.backend);
 }
+
+// Checkboxes submit only when checked, so carry each row's positional index
+// as the value, matching the server-side enumeration of the parallel lists.
+function indexRouteUploads() {
+  routeBody.querySelectorAll("tr").forEach((row, index) => {
+    const checkbox = row.querySelector('input[name="route_upload"]');
+    checkbox.value = String(index);
+  });
+}
+
+document
+  .getElementById("publish-form")
+  .addEventListener("submit", indexRouteUploads);
 
 function refreshRouteBackends(selected) {
   const names = SEEN_BACKENDS();

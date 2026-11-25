@@ -12,7 +12,7 @@ from typing import Iterable
 import requests
 from flask import Flask, Response, g, request
 from requests.adapters import HTTPAdapter
-from werkzeug.exceptions import HTTPException
+from werkzeug.exceptions import ClientDisconnected, HTTPException
 
 from common.config import GatewayConfig, catalog_from_env
 from gateway.config_store import ConfigStore
@@ -20,6 +20,12 @@ from gateway.config_store import ConfigStore
 LOG = logging.getLogger("gateway")
 
 ALL_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+
+# Upload routes relay raw bodies straight to the backend.  The buffer size is
+# fixed: a 128 MiB package costs the same memory as a 1 KiB one because the
+# body is never buffered in full.
+DEFAULT_MAX_UPLOAD_BYTES = 128 * 1024 * 1024
+UPLOAD_CHUNK_SIZE = 64 * 1024
 
 HOP_BY_HOP = {
     "connection",
@@ -66,6 +72,62 @@ class _SessionPool:
             session = _build_session()
             self._local.session = session
         return session
+
+
+class UploadClientAborted(ConnectionError):
+    """Raised when the client ends the body before Content-Length bytes."""
+
+
+def _is_client_abort(error: BaseException) -> bool:
+    """Whether *error* wraps an early client disconnect during upload."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (UploadClientAborted, ClientDisconnected)):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+class _BoundedRequestBody:
+    """File-like view over the incoming request stream.
+
+    urllib3 treats any object with a ``read`` method as a streamed body and
+    pulls fixed-size chunks from it instead of loading the body in memory.
+    At most ``remaining`` bytes are ever exposed, so a client lying about
+    ``Content-Length`` cannot push extra octets at the backend.
+    """
+
+    def __init__(self, stream, length: int) -> None:
+        self._stream = stream
+        self._remaining = length
+
+    @property
+    def remaining(self) -> int:
+        return self._remaining
+
+    def read(self, size: int = -1) -> bytes:
+        if self._remaining <= 0:
+            return b""
+        if size is None or size < 0 or size > self._remaining:
+            size = self._remaining
+        chunk = self._stream.read(size)
+        if not chunk and self._remaining > 0:
+            # The WSGI stream ended before the declared Content-Length was
+            # received: the client (or an intermediate proxy) hung up.
+            # gunicorn's Body signals this with an empty read, werkzeug with
+            # ClientDisconnected; turn both into one explicit failure so the
+            # upstream connection is closed instead of left waiting.
+            raise UploadClientAborted(
+                f"request body ended {self._remaining} bytes before Content-Length"
+            )
+        if len(chunk) > size:
+            # Never expose more than the caller asked for.
+            chunk = chunk[:size]
+        if chunk:
+            self._remaining -= len(chunk)
+        return chunk
 
 
 def _request_headers() -> dict[str, str]:
@@ -181,6 +243,39 @@ def _relay_body(upstream: requests.Response) -> Iterable[bytes]:
         upstream.close()
 
 
+def _build_proxied_response(
+    upstream: requests.Response,
+    config: GatewayConfig,
+    route,
+    backend,
+) -> Response:
+    headers = _response_headers(upstream)
+    if request.method == "HEAD" or upstream.status_code in (204, 304):
+        upstream_length = upstream.headers.get("Content-Length")
+        upstream.close()
+        response = Response(b"", status=upstream.status_code)
+        # A HEAD response must describe the entity a GET would return.
+        if request.method == "HEAD" and upstream_length is not None:
+            response.headers["Content-Length"] = upstream_length
+    else:
+        response = Response(_relay_body(upstream), status=upstream.status_code)
+    # Replace Flask's defaults for single-valued headers (Content-Type) and
+    # only append genuinely repeated headers such as Set-Cookie.
+    replaced: set[str] = set()
+    for name, value in headers:
+        lower = name.lower()
+        if lower in replaced:
+            response.headers.add(name, value)
+        else:
+            response.headers[name] = value
+            replaced.add(lower)
+    response.headers["X-Gateway-Backend"] = backend.name
+    response.headers["X-Gateway-Route"] = route.path
+    response.headers["X-Gateway-Config-Version"] = str(config.version)
+    response.headers["X-Gateway-Request-Id"] = g.request_id
+    return response
+
+
 def _json_error_for_unhandled_exception(error: Exception) -> Response:
     LOG.exception("unhandled gateway error: %s", error)
     config: GatewayConfig | None = g.get("config_snapshot")
@@ -196,9 +291,17 @@ def create_app() -> Flask:
             format="%(asctime)s %(levelname)s %(name)s %(message)s",
         )
     app = Flask(__name__)
-    app.config["MAX_CONTENT_LENGTH"] = int(
-        os.environ.get("MAX_REQUEST_BYTES", str(16 * 1024 * 1024))
+    max_upload_bytes = int(
+        os.environ.get("MAX_UPLOAD_BYTES", str(DEFAULT_MAX_UPLOAD_BYTES))
     )
+    # MAX_CONTENT_LENGTH only wraps the WSGI input stream as a safety net;
+    # upload routes enforce MAX_UPLOAD_BYTES themselves.  Keep it at least as
+    # large as the upload ceiling so a valid upload cannot trip the generic
+    # guard before the route-specific check runs.
+    max_request_bytes = int(
+        os.environ.get("MAX_REQUEST_BYTES", str(DEFAULT_MAX_UPLOAD_BYTES))
+    )
+    app.config["MAX_CONTENT_LENGTH"] = max(max_request_bytes, max_upload_bytes)
     catalog = catalog_from_env(os.environ.get("BACKEND_CATALOG"))
     store = ConfigStore(
         os.environ.get("CONFIG_PATH", "/data/routes.json"),
@@ -286,6 +389,132 @@ def create_app() -> Flask:
         if request.query_string:
             target += "?" + request.query_string.decode("latin-1")
 
+        if route.upload and request.method in ("POST", "PUT"):
+            # Streaming upload path.  All reject conditions are decided from
+            # the headers alone, before any backend connection is opened.
+            content_length_raw = request.headers.get("Content-Length")
+            if content_length_raw is None:
+                # Chunked/unknown-length bodies cannot be size-checked up
+                # front and are not part of the CI upload contract.
+                return _json_error(
+                    411,
+                    "length_required",
+                    "上传请求必须带 Content-Length",
+                    config,
+                    path=request_path,
+                    backend=backend.name,
+                )
+            try:
+                content_length = int(content_length_raw)
+            except (TypeError, ValueError):
+                return _json_error(
+                    400,
+                    "bad_content_length",
+                    "Content-Length 不是合法整数",
+                    config,
+                    path=request_path,
+                    backend=backend.name,
+                )
+            if content_length < 0:
+                return _json_error(
+                    400,
+                    "bad_content_length",
+                    "Content-Length 不能为负数",
+                    config,
+                    path=request_path,
+                    backend=backend.name,
+                )
+            if content_length > max_upload_bytes:
+                LOG.warning(
+                    "upload rejected before upstream: length=%s limit=%s path=%s",
+                    content_length,
+                    max_upload_bytes,
+                    request_path,
+                )
+                return _json_error(
+                    413,
+                    "upload_too_large",
+                    f"上传包超过网关上限 {max_upload_bytes} 字节",
+                    config,
+                    path=request_path,
+                    backend=backend.name,
+                )
+
+            upload_headers = _request_headers()
+            # Relay the framing the client declared.  With Content-Length
+            # present urllib3 sends the streamed body unchunked.
+            upload_headers["Content-Length"] = str(content_length)
+            body = _BoundedRequestBody(request.stream, content_length)
+            try:
+                try:
+                    upstream = pool.get().request(
+                        request.method,
+                        target,
+                        headers=upload_headers,
+                        data=body,
+                        stream=True,
+                        allow_redirects=False,
+                        timeout=(connect_timeout, read_timeout),
+                    )
+                except requests.Timeout:
+                    LOG.warning(
+                        "upstream timeout backend=%s target=%s", backend.name, target
+                    )
+                    return _json_error(
+                        504,
+                        "upstream_timeout",
+                        "后端响应超时",
+                        config,
+                        path=request_path,
+                        backend=backend.name,
+                    )
+                except requests.RequestException as exc:
+                    if _is_client_abort(exc):
+                        # The client ended the body early.  urllib3 has closed
+                        # the upstream socket, so the archive sees EOF and
+                        # discards its partial temporary file.  Nothing can be
+                        # delivered to the gone client.
+                        LOG.warning(
+                            "upload aborted by client backend=%s bytes_sent=%s",
+                            backend.name,
+                            content_length - body.remaining,
+                        )
+                        return Response(status=499)
+                    LOG.warning(
+                        "upstream error backend=%s target=%s: %s",
+                        backend.name,
+                        target,
+                        exc,
+                    )
+                    return _json_error(
+                        502,
+                        "upstream_error",
+                        "无法连接后端",
+                        config,
+                        path=request_path,
+                        backend=backend.name,
+                    )
+                # Response streaming starts when Flask iterates the body.  A
+                # client hang-up there also closes the upstream so the archive
+                # is not left waiting on a half-open connection.
+                try:
+                    return _build_proxied_response(upstream, config, route, backend)
+                except (ClientDisconnected, ConnectionError, OSError) as exc:
+                    LOG.warning(
+                        "upload client disconnected backend=%s: %s", backend.name, exc
+                    )
+                    upstream.close()
+                    return Response(status=499)
+            except ClientDisconnected:
+                # werkzeug's development server raises this directly from the
+                # input stream instead of returning an empty read.
+                LOG.warning(
+                    "upload aborted by client backend=%s bytes_sent=%s",
+                    backend.name,
+                    content_length - body.remaining,
+                )
+                return Response(status=499)
+
         try:
             upstream = pool.get().request(
                 request.method,
@@ -319,31 +548,7 @@ def create_app() -> Flask:
                 backend=backend.name,
             )
 
-        headers = _response_headers(upstream)
-        if request.method == "HEAD" or upstream.status_code in (204, 304):
-            upstream_length = upstream.headers.get("Content-Length")
-            upstream.close()
-            response = Response(b"", status=upstream.status_code)
-            # A HEAD response must describe the entity a GET would return.
-            if request.method == "HEAD" and upstream_length is not None:
-                response.headers["Content-Length"] = upstream_length
-        else:
-            response = Response(_relay_body(upstream), status=upstream.status_code)
-        # Replace Flask's defaults for single-valued headers (Content-Type) and
-        # only append genuinely repeated headers such as Set-Cookie.
-        replaced: set[str] = set()
-        for name, value in headers:
-            lower = name.lower()
-            if lower in replaced:
-                response.headers.add(name, value)
-            else:
-                response.headers[name] = value
-                replaced.add(lower)
-        response.headers["X-Gateway-Backend"] = backend.name
-        response.headers["X-Gateway-Route"] = route.path
-        response.headers["X-Gateway-Config-Version"] = str(config.version)
-        response.headers["X-Gateway-Request-Id"] = g.request_id
-        return response
+        return _build_proxied_response(upstream, config, route, backend)
 
     @app.errorhandler(413)
     def too_large(_error) -> Response:
